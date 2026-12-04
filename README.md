@@ -1,0 +1,9 @@
+# Fabric Recorder
+
+Video recording for Fabric apps (Faryn's gameplay recordings, Task Proxy's website loops): frames of raw pixels piped
+to `ffmpeg`, paced on a steady clock, with a soundtrack added after and a still of the last frame. Its docs are a
+[Task Proxy](https://www.taskproxy.com) page: [Fabric Recorder](.taskproxy/pages/9f4e5871-3587-4b70-b9c7-35c04a92689e.md), and
+[Publish](.taskproxy/pages/25948db5-258f-43f9-9c75-added5a22ac6.md) for putting it on crates.io (`PowerShell/Publish.ps1` runs
+before each commit).
+
+Licensed under the MIT license or the Apache License 2.0, at your option.

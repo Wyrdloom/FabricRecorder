@@ -1,0 +1,14 @@
+[
+  {
+    "name": "Fabric Recorder",
+    "icon": "video|bordered",
+    "url": "/9f4e5871-3587-4b70-b9c7-35c04a92689e",
+    "children": null
+  },
+  {
+    "name": "Publish",
+    "icon": "package",
+    "url": "/25948db5-258f-43f9-9c75-added5a22ac6",
+    "children": null
+  }
+]

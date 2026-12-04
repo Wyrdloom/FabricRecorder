@@ -1,0 +1,14 @@
+[package]
+name = "fabric_recorder"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2024"
+description = "Video recording for Fabric apps: frames piped to ffmpeg, paced, with a soundtrack and a poster."
+repository = "https://github.com/Wyrdloom/FabricRecorder"
+keywords = ["recording", "video", "ffmpeg", "capture"]
+categories = ["multimedia::video"]
+exclude = [".taskproxy/", "PowerShell/"]
+
+[lib]
+name = "fabric_recorder"
+path = "src/lib.rs"
