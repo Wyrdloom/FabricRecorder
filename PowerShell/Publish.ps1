@@ -185,6 +185,27 @@ function Get-ChangedCrates([string[]]$Files) {
     return @($crates | Select-Object -Unique)
 }
 
+# What crates.io checks only as a crate is uploaded, checked for every crate first (2026-12-04: a keyword holding part of
+# fabric_wav's description stopped the first publish partway): a description and licence, at most five keywords, each
+# at most 20 characters of letters, digits, _, - and +, starting with a letter or digit, and at most five categories.
+function Assert-PublishDetails {
+    $global:LASTEXITCODE = 0
+    $json = cargo metadata --no-deps --format-version 1 --manifest-path (Join-Path $root 'Cargo.toml')
+    if ($LASTEXITCODE) { throw "cargo metadata failed with exit code $LASTEXITCODE." }
+    $problems = foreach ($package in (($json -join "`n") | ConvertFrom-Json).packages) {
+        $name = $package.name
+        if (-not "$($package.description)".Trim()) { "${name}: it has no description." }
+        if (-not $package.license -and -not $package.license_file) { "${name}: it has no licence." }
+        $keywords = @($package.keywords)
+        if ($keywords.Count -gt 5) { "${name}: $($keywords.Count) keywords, and crates.io takes at most 5." }
+        foreach ($keyword in $keywords) {
+            if ($keyword -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_+-]{0,19}$') { "${name}: the keyword '$keyword' isn't one crates.io takes (at most 20 letters, digits, _, - or +)." }
+        }
+        if (@($package.categories).Count -gt 5) { "${name}: more than 5 categories." }
+    }
+    if ($problems) { throw "crates.io would refuse these:`n$($problems -join "`n")" }
+}
+
 $changes = @(Get-CodeChanges)
 $changes | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
 if (-not $All -and -not $changes.Count) {
@@ -194,6 +215,7 @@ if (-not $All -and -not $changes.Count) {
 }
 # First, so the tests use the updated dependencies (security fixes such as the ones Dependabot reports).
 if (-not $SkipCargoUpdate) { Invoke-Check "Update Fabric Recorder's Rust dependencies" { cargo update } }
+Invoke-Check "Check Fabric Recorder's details for crates.io" { Assert-PublishDetails }
 if (-not $SkipTests) {
         Invoke-Check "Run Fabric Recorder's tests" { cargo test }
 }
