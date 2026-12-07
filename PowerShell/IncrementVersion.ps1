@@ -52,6 +52,8 @@ if ($LASTEXITCODE) { throw "cargo metadata failed with exit code $LASTEXITCODE f
 $metadata = ($json -join "`n") | ConvertFrom-Json
 $manifests = [ordered]@{}
 $packages = foreach ($package in $metadata.packages) {
+    # (A crate never published, publish = false, has no version to increment: the end-to-end tests')
+    if ($null -ne $package.publish -and -not @($package.publish).Count) { continue }
     $folder = [IO.Path]::GetRelativePath($metadata.workspace_root, (Split-Path $package.manifest_path -Parent))
     [pscustomobject]@{ Name = $package.name; Manifest = if ($folder -eq '.') { $workspace } else { Join-Path $root $folder 'Cargo.toml' } }
 }

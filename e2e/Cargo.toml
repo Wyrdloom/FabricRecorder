@@ -1,0 +1,13 @@
+[package]
+name = "fabric_recorder_e2e"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2024"
+description = "Fabric Recorder's end-to-end tests: recordings encoded by this computer's ffmpeg. Run locally by PowerShell/Publish.ps1, never in CI, and never published."
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+fabric_recorder = { path = ".." }

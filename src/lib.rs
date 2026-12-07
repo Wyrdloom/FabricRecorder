@@ -12,7 +12,7 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 
 /// How a recording's video is encoded.
@@ -139,37 +139,79 @@ pub fn place_frame(at: f64, written: u64, fps: f64) -> Option<u64> {
     Some((slot - w).floor().max(0.0) as u64)
 }
 
+/// How `ffmpeg` is run: the program itself ([`System`]), or a stand-in in tests, which then need no ffmpeg.
+trait Programs {
+    /// Starts ffmpeg with `args`, its input piped to it and its output let go (its errors shown).
+    fn start(&self, args: &[String]) -> std::io::Result<Box<dyn Process>>;
+    /// Runs ffmpeg with `args`, with no input and its output and errors let go: whether it ended well.
+    fn succeeds(&self, args: &[String]) -> bool;
+}
+
+/// A program started: its input, until it's taken, and its end.
+trait Process: Send + Sync {
+    /// Its input, piped to it; None once taken.
+    fn input(&mut self) -> Option<Box<dyn Write + Send + Sync>>;
+    /// Waits for it to end: whether it ended well.
+    fn wait(&mut self) -> bool;
+}
+
+/// The `ffmpeg` on this computer's PATH.
+struct System;
+
+impl Programs for System {
+    fn start(&self, args: &[String]) -> std::io::Result<Box<dyn Process>> {
+        let child = Command::new("ffmpeg").args(args).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+        Ok(Box::new(child))
+    }
+
+    fn succeeds(&self, args: &[String]) -> bool {
+        Command::new("ffmpeg").args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+}
+
+impl Process for Child {
+    fn input(&mut self) -> Option<Box<dyn Write + Send + Sync>> {
+        self.stdin.take().map(|stdin| Box::new(stdin) as Box<dyn Write + Send + Sync>)
+    }
+
+    fn wait(&mut self) -> bool {
+        Child::wait(self).is_ok_and(|status| status.success())
+    }
+}
+
+/// Whether ffmpeg run by `programs` encodes on the GPU (VAAPI): tried on a frame the size of `VAAPI_PROBE`.
+fn vaapi_probe(programs: &dyn Programs) -> bool {
+    programs.succeeds(&strings(&["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &format!("color=black:s={VAAPI_PROBE}:d=0.1"), "-vaapi_device", VAAPI_DEVICE, "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-f", "null", "-"]))
+}
+
 /// Whether ffmpeg can encode H.264 on the GPU here (VAAPI): tried once, on a frame the size of `VAAPI_PROBE`
 /// (Faryn, 2026-11-30: tried at 64x64, smaller than encoders take, it always failed, and every recording was encoded
 /// on the CPU).
 pub fn vaapi_works() -> bool {
     static WORKS: OnceLock<bool> = OnceLock::new();
-    *WORKS.get_or_init(|| {
-        Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &format!("color=black:s={VAAPI_PROBE}:d=0.1"), "-vaapi_device", VAAPI_DEVICE, "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-f", "null", "-"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
+    *WORKS.get_or_init(|| vaapi_probe(&System))
 }
 
 /// `ffmpeg` encoding a recording: started with [`Encoder::start`], given frames with [`Encoder::write`], ended with
 /// [`Encoder::finish`].
 pub struct Encoder {
-    child: Child,
-    stdin: Option<ChildStdin>,
+    process: Box<dyn Process>,
+    stdin: Option<Box<dyn Write + Send + Sync>>,
     frame_bytes: usize,
 }
 
 impl Encoder {
     /// Starts encoding `video` to `path`: on the GPU when it's `Live` or `Offline` and `gpu` and ffmpeg can there.
     pub fn start(path: &Path, video: Video, gpu: bool) -> Result<Encoder, String> {
-        let vaapi = gpu && matches!(video.encode, Encode::Live | Encode::Offline) && vaapi_works();
+        Encoder::start_with(&System, path, video, gpu && matches!(video.encode, Encode::Live | Encode::Offline) && vaapi_works())
+    }
+
+    /// Starts encoding `video` to `path` with `programs`, on the GPU when `vaapi`.
+    fn start_with(programs: &dyn Programs, path: &Path, video: Video, vaapi: bool) -> Result<Encoder, String> {
         let args = ffmpeg_args(&path.to_string_lossy(), video, vaapi);
-        let mut child = Command::new("ffmpeg").args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().map_err(|err| format!("ffmpeg couldn't run: {err}"))?;
-        let stdin = child.stdin.take().ok_or("ffmpeg took no input")?;
-        Ok(Encoder { child, stdin: Some(stdin), frame_bytes: video.size[0] as usize * video.size[1] as usize * 4 })
+        let mut process = programs.start(&args).map_err(|err| format!("ffmpeg couldn't run: {err}"))?;
+        let stdin = process.input().ok_or("ffmpeg took no input")?;
+        Ok(Encoder { process, stdin: Some(stdin), frame_bytes: video.size[0] as usize * video.size[1] as usize * 4 })
     }
 
     /// One frame (four bytes a pixel, rows top first, as `Video::pixels` says), shown for one frame of the video.
@@ -184,17 +226,25 @@ impl Encoder {
     /// Ends the recording: true when ffmpeg wrote the file whole.
     pub fn finish(mut self) -> bool {
         drop(self.stdin.take());
-        self.child.wait().is_ok_and(|status| status.success())
+        self.process.wait()
     }
+}
+
+/// The ffmpeg arguments that write a frame (RGBA, `size`) to `path` as a WebP still at `width`, quality 85.
+fn poster_args(size: [u32; 2], width: u32, path: &Path) -> Vec<String> {
+    strings(&["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", size[0], size[1]), "-i", "-", "-frames:v", "1", "-vf", &format!("scale={width}:-2:flags=lanczos"), "-c:v", "libwebp", "-quality", "85", &path.to_string_lossy()])
 }
 
 /// Writes `frame` (RGBA, `size`) to `path` as a WebP still at `width` (its height in step) and quality 85: a video's
 /// poster. True when it was written.
 pub fn poster(frame: &[u8], size: [u32; 2], width: u32, path: &Path) -> bool {
-    let args = strings(&["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", size[0], size[1]), "-i", "-", "-frames:v", "1", "-vf", &format!("scale={width}:-2:flags=lanczos"), "-c:v", "libwebp", "-quality", "85", &path.to_string_lossy()]);
-    let Ok(mut child) = Command::new("ffmpeg").args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).spawn() else { return false };
-    let wrote = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(frame).is_ok());
-    child.wait().is_ok_and(|s| s.success()) && wrote
+    poster_with(&System, frame, size, width, path)
+}
+
+fn poster_with(programs: &dyn Programs, frame: &[u8], size: [u32; 2], width: u32, path: &Path) -> bool {
+    let Ok(mut process) = programs.start(&poster_args(size, width, path)) else { return false };
+    let wrote = process.input().is_some_and(|mut stdin| stdin.write_all(frame).is_ok());
+    process.wait() && wrote
 }
 
 #[cfg(test)]
@@ -247,24 +297,132 @@ mod tests {
         assert_eq!(place_frame(5.0 / 60.0, 2, 60.0), Some(3));
     }
 
-    /// ffmpeg, where it's installed, writes a short recording and a poster from frames given.
+    /// A stand-in for ffmpeg: it records each run's arguments and what it was given, and ends as told (well, or
+    /// not); it can refuse to start, or stop taking input partway.
+    /// Each run's arguments, and what it was given.
+    type Runs = Vec<(Vec<String>, Vec<u8>)>;
+
+    #[derive(Clone, Default)]
+    struct Ffmpeg {
+        runs: std::sync::Arc<std::sync::Mutex<Runs>>,
+        fails: bool,
+        missing: bool,
+        takes: Option<usize>,
+    }
+
+    struct Run {
+        ffmpeg: Ffmpeg,
+        at: usize,
+        input_taken: bool,
+    }
+
+    /// What a stand-in run is given: kept with its arguments, up to as much as it takes.
+    struct Input(Run);
+
+    impl Write for Input {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut runs = self.0.ffmpeg.runs.lock().unwrap();
+            let given = &mut runs[self.0.at].1;
+            let room = self.0.ffmpeg.takes.map_or(usize::MAX, |most| most.saturating_sub(given.len()));
+            if room == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Broken pipe"));
+            }
+            let taken = bytes.len().min(room);
+            given.extend_from_slice(&bytes[..taken]);
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Process for Run {
+        fn input(&mut self) -> Option<Box<dyn Write + Send + Sync>> {
+            if std::mem::replace(&mut self.input_taken, true) {
+                return None;
+            }
+            Some(Box::new(Input(Run { ffmpeg: self.ffmpeg.clone(), at: self.at, input_taken: true })))
+        }
+
+        fn wait(&mut self) -> bool {
+            !self.ffmpeg.fails
+        }
+    }
+
+    impl Programs for Ffmpeg {
+        fn start(&self, args: &[String]) -> std::io::Result<Box<dyn Process>> {
+            if self.missing {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"));
+            }
+            let mut runs = self.runs.lock().unwrap();
+            runs.push((args.to_vec(), Vec::new()));
+            Ok(Box::new(Run { ffmpeg: self.clone(), at: runs.len() - 1, input_taken: false }))
+        }
+
+        fn succeeds(&self, args: &[String]) -> bool {
+            self.runs.lock().unwrap().push((args.to_vec(), Vec::new()));
+            !self.fails && !self.missing
+        }
+    }
+
+    impl Ffmpeg {
+        fn runs(&self) -> Runs {
+            self.runs.lock().unwrap().clone()
+        }
+    }
+
+    /// Frames given are piped to ffmpeg whole, in order, run with the recording's arguments; a frame of the wrong size
+    /// is refused; the recording is whole when ffmpeg ends well. A poster is the frame piped to its own run.
     #[test]
     fn frames_given_are_written_as_a_video_and_a_poster() {
-        if Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("fabric-recorder-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = Ffmpeg::default();
         let video = Video { size: [64, 48], pixels: Pixels::Rgba, fps: 30.0, encode: Encode::Web { width: 64, crf: 30 } };
-        let mut encoder = Encoder::start(&dir.join("loop.mp4"), video, false).unwrap();
-        let frame = vec![200u8; 64 * 48 * 4];
-        for _ in 0..10 {
-            encoder.write(&frame).unwrap();
+        let mut encoder = Encoder::start_with(&ffmpeg, Path::new("out/loop.mp4"), video, false).unwrap();
+        let frames: Vec<Vec<u8>> = (0..10).map(|n| vec![n as u8 * 20; 64 * 48 * 4]).collect();
+        for frame in &frames {
+            encoder.write(frame).unwrap();
         }
-        assert!(encoder.write(&[0; 3]).is_err(), "a frame of the wrong size");
+        assert_eq!(encoder.write(&[0; 3]), Err(String::from("A frame of 3 bytes, where 12288 were expected.")));
         assert!(encoder.finish());
-        assert!(std::fs::metadata(dir.join("loop.mp4")).unwrap().len() > 0);
-        assert!(poster(&frame, [64, 48], 32, &dir.join("loop.webp")));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(poster_with(&ffmpeg, &frames[9], [64, 48], 32, Path::new("out/loop.webp")));
+        let runs = ffmpeg.runs();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].0, ffmpeg_args("out/loop.mp4", video, false));
+        assert!(runs[0].1 == frames.concat(), "every frame, whole and in order");
+        assert_eq!(runs[1].0, poster_args([64, 48], 32, Path::new("out/loop.webp")));
+        assert_eq!((value(&runs[1].0, "-c:v"), value(&runs[1].0, "-vf"), runs[1].0.last().map(String::as_str)), (Some("libwebp"), Some("scale=32:-2:flags=lanczos"), Some("out/loop.webp")));
+        assert!(runs[1].1 == frames[9]);
+    }
+
+    /// ffmpeg that isn't there, stops taking frames, or ends badly: each is said, and nothing's taken for whole.
+    #[test]
+    fn an_ffmpeg_that_fails_is_said() {
+        let video = Video { size: [2, 2], pixels: Pixels::Bgra, fps: 30.0, encode: Encode::Live };
+        let missing = Ffmpeg { missing: true, ..Ffmpeg::default() };
+        assert_eq!(Encoder::start_with(&missing, Path::new("a.mp4"), video, false).err(), Some(String::from("ffmpeg couldn't run: No such file or directory")));
+        assert!(!poster_with(&missing, &[0; 16], [2, 2], 2, Path::new("a.webp")));
+        let stops = Ffmpeg { takes: Some(20), ..Ffmpeg::default() };
+        let mut encoder = Encoder::start_with(&stops, Path::new("a.mp4"), video, true).unwrap();
+        assert_eq!(value(&stops.runs()[0].0, "-c:v"), Some("h264_vaapi"), "on the GPU when asked");
+        encoder.write(&[1; 16]).unwrap();
+        assert_eq!(encoder.write(&[2; 16]), Err(String::from("ffmpeg stopped taking frames: Broken pipe")));
+        assert!(!poster_with(&stops, &[0; 21], [2, 2], 2, Path::new("a.webp")), "a poster not all taken isn't written");
+        let fails = Ffmpeg { fails: true, ..Ffmpeg::default() };
+        let encoder = Encoder::start_with(&fails, Path::new("a.mp4"), video, false).unwrap();
+        assert!(!encoder.finish());
+        assert!(!poster_with(&fails, &[0; 16], [2, 2], 2, Path::new("a.webp")));
+    }
+
+    /// The GPU encoder is tried with ffmpeg on a frame of `VAAPI_PROBE` on the VAAPI device; it works when that run
+    /// ends well.
+    #[test]
+    fn the_gpu_encoder_is_tried_on_the_vaapi_device() {
+        let ffmpeg = Ffmpeg::default();
+        assert!(vaapi_probe(&ffmpeg));
+        let args = &ffmpeg.runs()[0].0;
+        assert_eq!((value(args, "-i"), value(args, "-vaapi_device"), value(args, "-c:v")), (Some("color=black:s=256x256:d=0.1"), Some(VAAPI_DEVICE), Some("h264_vaapi")));
+        assert!(!vaapi_probe(&Ffmpeg { fails: true, ..Ffmpeg::default() }));
+        assert!(!vaapi_probe(&Ffmpeg { missing: true, ..Ffmpeg::default() }));
     }
 }

@@ -4,4 +4,11 @@ version = 4
 
 [[package]]
 name = "fabric_recorder"
-version = "0.1.2"
+version = "0.1.3"
+
+[[package]]
+name = "fabric_recorder_e2e"
+version = "0.1.0"
+dependencies = [
+ "fabric_recorder",
+]

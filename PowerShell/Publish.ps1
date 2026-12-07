@@ -6,8 +6,8 @@ Prepares a commit of Fabric Recorder: updates its Rust dependencies, runs its te
 Select this script in Task Proxy's Git Controller (Run Before Commit) to run it before every commit. If any step fails,
 the commit is cancelled.
 
-Fabric Recorder is one crate, fabric_recorder: a commit that changes its code gets a new version. Files in .taskproxy/
-and PowerShell/, Markdown files, Cargo.lock, what its exclude leaves out of the crate, and a Cargo.toml changed only in
+Fabric Recorder is one crate, fabric_recorder: a commit that changes its code gets a new version. Files in .taskproxy/,
+PowerShell/ and e2e/ (the end-to-end tests, never published), Markdown files, Cargo.lock, what its exclude leaves out of the crate, and a Cargo.toml changed only in
 its version change no version. IncrementVersion.ps1 increments it, leaving it alone when it was already incremented
 since the last commit by as much as -Version asks (by a Publish whose commit didn't go ahead), so running this again
 before committing increments nothing twice.
@@ -168,7 +168,7 @@ function Get-CodeChanges {
             if ($status -match 'R') { $files += $fields[$i] }
         }
     }
-    $files = @($files | Where-Object { $_ -notmatch '^(\.taskproxy|PowerShell)/' -and $_ -notmatch '\.md$' -and $_ -ne 'Cargo.lock' })
+    $files = @($files | Where-Object { $_ -notmatch '^(\.taskproxy|PowerShell|e2e)/' -and $_ -notmatch '\.md$' -and $_ -ne 'Cargo.lock' })
     if (-not $files.Count) { return @() }
     # Files a crate leaves out of itself, and manifests changed only in their versions
     $crates = @(Get-WorkspaceCrates | Sort-Object { $_.Folder.Length } -Descending)
@@ -242,7 +242,10 @@ if (-not $All -and -not $changes.Count) {
 if (-not $SkipCargoUpdate) { Invoke-Check "Update Fabric Recorder's Rust dependencies" { cargo update } }
 Invoke-Check "Check Fabric Recorder's details for crates.io" { Assert-PublishDetails }
 if (-not $SkipTests) {
-        Invoke-Check "Run Fabric Recorder's tests" { cargo test }
+    # The unit tests need nothing outside the repository (ffmpeg is a stand-in in them); then the same checks against
+    # this computer's ffmpeg, on this computer only (never in CI), which fail when it's missing.
+    Invoke-Check "Run Fabric Recorder's unit tests" { cargo test -p fabric_recorder }
+    Invoke-Check "Run Fabric Recorder's end-to-end tests" { cargo test -p fabric_recorder_e2e }
 }
 # Last, once everything has passed, so a Publish that fails leaves the versions alone.
 if (-not $SkipIncrementVersion) {
