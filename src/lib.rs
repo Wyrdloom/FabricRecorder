@@ -60,6 +60,12 @@ const X264_LABEL: &str = "setparams=color_primaries=bt709:color_trc=bt709:colors
 /// How a recording's colours are labeled: limited-range BT.709.
 pub const VIDEO_COLOR: [&str; 8] = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"];
 
+/// A file's path as ffmpeg must be given it: `file:` first, or a name such as `loop:1.mp4` is read as a protocol
+/// (`concat:`, `pipe:` and `http:` among them) and one starting with `-` as an option.
+pub fn file_arg(path: &str) -> String {
+    format!("file:{path}")
+}
+
 fn strings(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
 }
@@ -75,6 +81,7 @@ pub fn ffmpeg_args(path: &str, video: Video, vaapi: bool) -> Vec<String> {
     let [w, h] = video.size;
     let crop = format!("crop={}:{}:0:0", w & !1, h & !1);
     let lossless = video.encode == Encode::Lossless;
+    let path = &file_arg(path);
     // (Lossless: the alpha byte read as padding, so x264 takes the frames as they come, unconverted: half its CPU
     // time went on converting them)
     let input = match (video.pixels, lossless) {
@@ -91,6 +98,8 @@ pub fn ffmpeg_args(path: &str, video: Video, vaapi: bool) -> Vec<String> {
             return a;
         }
         Encode::Web { width, crf } => {
+            // (Even, as yuv420p needs: x264 refuses an odd width)
+            let width = (width & !1).max(2);
             a.extend(strings(&["-vf", &format!("{crop},scale={width}:-2:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p,{X264_LABEL}"), "-c:v", "libx264", "-preset", "slow", "-crf", &crf.to_string(), "-an"]));
         }
         Encode::Live | Encode::Offline => {
@@ -119,6 +128,7 @@ pub fn ffmpeg_args(path: &str, video: Video, vaapi: bool) -> Vec<String> {
 /// encoded as AAC, or as FLAC when `lossless` (a master's).
 pub fn mux_args(video: &str, audio: &str, out: &str, lossless: bool) -> Vec<String> {
     let sound: &[&str] = if lossless { &["-c:a", "flac"] } else { &["-c:a", "aac", "-b:a", "160k"] };
+    let (video, audio, out) = (&file_arg(video), &file_arg(audio), &file_arg(out));
     let mut a = strings(&["-hide_banner", "-loglevel", "error", "-y", "-i", video, "-i", audio, "-map", "0:v", "-map", "1:a", "-c:v", "copy"]);
     a.extend(strings(sound));
     a.extend(strings(&["-movflags", "+faststart", out]));
@@ -198,6 +208,8 @@ pub struct Encoder {
     process: Box<dyn Process>,
     stdin: Option<Box<dyn Write + Send + Sync>>,
     frame_bytes: usize,
+    /// Whether ffmpeg has been waited for (by `finish`, or when dropped).
+    ended: bool,
 }
 
 impl Encoder {
@@ -208,10 +220,13 @@ impl Encoder {
 
     /// Starts encoding `video` to `path` with `programs`, on the GPU when `vaapi`.
     fn start_with(programs: &dyn Programs, path: &Path, video: Video, vaapi: bool) -> Result<Encoder, String> {
+        if video.size.iter().any(|side| *side < 2) {
+            return Err(format!("A video {}x{} is too small to encode: each side needs 2 pixels or more.", video.size[0], video.size[1]));
+        }
         let args = ffmpeg_args(&path.to_string_lossy(), video, vaapi);
         let mut process = programs.start(&args).map_err(|err| format!("ffmpeg couldn't run: {err}"))?;
         let stdin = process.input().ok_or("ffmpeg took no input")?;
-        Ok(Encoder { process, stdin: Some(stdin), frame_bytes: video.size[0] as usize * video.size[1] as usize * 4 })
+        Ok(Encoder { process, stdin: Some(stdin), frame_bytes: video.size[0] as usize * video.size[1] as usize * 4, ended: false })
     }
 
     /// One frame (four bytes a pixel, rows top first, as `Video::pixels` says), shown for one frame of the video.
@@ -225,14 +240,29 @@ impl Encoder {
 
     /// Ends the recording: true when ffmpeg wrote the file whole.
     pub fn finish(mut self) -> bool {
+        self.end()
+    }
+
+    fn end(&mut self) -> bool {
         drop(self.stdin.take());
+        self.ended = true;
         self.process.wait()
+    }
+}
+
+/// An encoder dropped unfinished (a write failed and its caller gave up) still ends its ffmpeg and waits for it, or
+/// the process stays behind as a zombie until the app ends.
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.end();
+        }
     }
 }
 
 /// The ffmpeg arguments that write a frame (RGBA, `size`) to `path` as a WebP still at `width`, quality 85.
 fn poster_args(size: [u32; 2], width: u32, path: &Path) -> Vec<String> {
-    strings(&["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", size[0], size[1]), "-i", "-", "-frames:v", "1", "-vf", &format!("scale={width}:-2:flags=lanczos"), "-c:v", "libwebp", "-quality", "85", &path.to_string_lossy()])
+    strings(&["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", size[0], size[1]), "-i", "-", "-frames:v", "1", "-vf", &format!("scale={width}:-2:flags=lanczos"), "-c:v", "libwebp", "-quality", "85", &file_arg(&path.to_string_lossy())])
 }
 
 /// Writes `frame` (RGBA, `size`) to `path` as a WebP still at `width` (its height in step) and quality 85: a video's
@@ -242,6 +272,10 @@ pub fn poster(frame: &[u8], size: [u32; 2], width: u32, path: &Path) -> bool {
 }
 
 fn poster_with(programs: &dyn Programs, frame: &[u8], size: [u32; 2], width: u32, path: &Path) -> bool {
+    // (A frame short of its size would be taken as no frame, and ffmpeg can end well having written nothing)
+    if frame.len() as u64 != u64::from(size[0]) * u64::from(size[1]) * 4 {
+        return false;
+    }
     let Ok(mut process) = programs.start(&poster_args(size, width, path)) else { return false };
     let wrote = process.input().is_some_and(|mut stdin| stdin.write_all(frame).is_ok());
     process.wait() && wrote
@@ -271,7 +305,7 @@ mod tests {
         assert_eq!((value(&web, "-pix_fmt"), value(&web, "-r"), value(&web, "-c:v"), value(&web, "-crf"), value(&web, "-preset")), (Some("rgba"), Some("30"), Some("libx264"), Some("24"), Some("slow")));
         assert!(value(&web, "-vf").unwrap().contains("scale=1280:-2"));
         assert!(web.contains(&String::from("-an")));
-        assert_eq!(web.last().map(String::as_str), Some("loop.mp4"));
+        assert_eq!(web.last().map(String::as_str), Some("file:loop.mp4"));
         let mux = mux_args("v.mp4", "a.wav", "out.mp4", false);
         assert_eq!((value(&mux, "-c:v"), value(&mux, "-c:a")), (Some("copy"), Some("aac")));
         assert_eq!(value(&mux_args("v.mp4", "a.wav", "out.mp4", true), "-c:a"), Some("flac"));
@@ -308,6 +342,7 @@ mod tests {
         fails: bool,
         missing: bool,
         takes: Option<usize>,
+        waited: std::sync::Arc<std::sync::Mutex<usize>>,
     }
 
     struct Run {
@@ -346,6 +381,7 @@ mod tests {
         }
 
         fn wait(&mut self) -> bool {
+            *self.ffmpeg.waited.lock().unwrap() += 1;
             !self.ffmpeg.fails
         }
     }
@@ -391,7 +427,7 @@ mod tests {
         assert_eq!(runs[0].0, ffmpeg_args("out/loop.mp4", video, false));
         assert!(runs[0].1 == frames.concat(), "every frame, whole and in order");
         assert_eq!(runs[1].0, poster_args([64, 48], 32, Path::new("out/loop.webp")));
-        assert_eq!((value(&runs[1].0, "-c:v"), value(&runs[1].0, "-vf"), runs[1].0.last().map(String::as_str)), (Some("libwebp"), Some("scale=32:-2:flags=lanczos"), Some("out/loop.webp")));
+        assert_eq!((value(&runs[1].0, "-c:v"), value(&runs[1].0, "-vf"), runs[1].0.last().map(String::as_str)), (Some("libwebp"), Some("scale=32:-2:flags=lanczos"), Some("file:out/loop.webp")));
         assert!(runs[1].1 == frames[9]);
     }
 
@@ -412,6 +448,28 @@ mod tests {
         let encoder = Encoder::start_with(&fails, Path::new("a.mp4"), video, false).unwrap();
         assert!(!encoder.finish());
         assert!(!poster_with(&fails, &[0; 16], [2, 2], 2, Path::new("a.webp")));
+    }
+
+    /// Names ffmpeg would read as a protocol or an option are given as files; an odd web width is made even; a video
+    /// too small to crop is refused; a poster's frame of the wrong size is never sent; an encoder dropped unfinished
+    /// still waits for its ffmpeg, once.
+    #[test]
+    fn what_ffmpeg_would_misread_is_never_asked_of_it() {
+        let web = Video { size: [64, 48], pixels: Pixels::Rgba, fps: 30.0, encode: Encode::Web { width: 1279, crf: 24 } };
+        let args = ffmpeg_args("loop:1.mp4", web, false);
+        assert_eq!(args.last().map(String::as_str), Some("file:loop:1.mp4"));
+        assert!(value(&args, "-vf").unwrap().contains("scale=1278:-2"), "{:?}", value(&args, "-vf"));
+        let mux = mux_args("-v.mp4", "concat:a|b", "out.mp4", false);
+        assert_eq!((mux[5].as_str(), mux[7].as_str(), mux.last().map(String::as_str)), ("file:-v.mp4", "file:concat:a|b", Some("file:out.mp4")));
+        let ffmpeg = Ffmpeg::default();
+        let tiny = Video { size: [1, 48], ..web };
+        assert!(Encoder::start_with(&ffmpeg, Path::new("a.mp4"), tiny, false).err().unwrap().contains("too small"));
+        assert!(!poster_with(&ffmpeg, &[0; 15], [2, 2], 2, Path::new("a.webp")));
+        assert!(ffmpeg.runs().is_empty(), "neither started ffmpeg");
+        drop(Encoder::start_with(&ffmpeg, Path::new("a.mp4"), web, false).unwrap());
+        assert_eq!(*ffmpeg.waited.lock().unwrap(), 1, "dropped: waited for");
+        assert!(Encoder::start_with(&ffmpeg, Path::new("a.mp4"), web, false).unwrap().finish());
+        assert_eq!(*ffmpeg.waited.lock().unwrap(), 2, "finished: waited for once, not again when dropped");
     }
 
     /// The GPU encoder is tried with ffmpeg on a frame of `VAAPI_PROBE` on the VAAPI device; it works when that run
