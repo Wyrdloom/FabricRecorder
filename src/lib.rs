@@ -7,9 +7,14 @@
 //!   converted to and labeled limited-range BT.709 (as browsers read video right); lossless RGB for a master; or a
 //!   web loop scaled to a width, as Task Proxy's site shows them. Frames may come already in a video's colours
 //!   ([`Pixels::Nv12`], converted on the app's GPU), and are then only encoded.
-//! - [`Encoder`] runs `ffmpeg` and takes frames.
+//! - [`Encoder`] runs `ffmpeg` and takes frames; [`SystemEncoder`] encodes them with the computer's own encoder
+//!   instead, no ffmpeg needed (a live recording's NV12 frames: [`system_encoder_works`] says whether it can here).
 //! - [`place_frame`] places a live frame on the video's clock, so render jitter neither skips nor doubles frames.
 //! - [`mux_args`] puts a soundtrack with the video; [`poster`] writes a still.
+
+mod system;
+
+pub use system::{Soundtrack, SystemEncoder, system_encoder_works};
 
 use std::io::Write;
 use std::path::Path;

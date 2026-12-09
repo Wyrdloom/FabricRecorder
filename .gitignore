@@ -1,3 +1,5 @@
 /target
 # What a failed Publish printed (PowerShell/Publish.ps1)
 /.logs/
+# This machine only: local Fabric Media crates in place of crates.io's
+/.cargo/
