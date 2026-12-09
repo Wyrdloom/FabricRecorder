@@ -5,7 +5,8 @@
 //!
 //! - [`ffmpeg_args`] says how a recording is encoded ([`Encode`]): H.264 on the GPU (VAAPI) or with x264, its colours
 //!   converted to and labeled limited-range BT.709 (as browsers read video right); lossless RGB for a master; or a
-//!   web loop scaled to a width, as Task Proxy's site shows them.
+//!   web loop scaled to a width, as Task Proxy's site shows them. Frames may come already in a video's colours
+//!   ([`Pixels::Nv12`], converted on the app's GPU), and are then only encoded.
 //! - [`Encoder`] runs `ffmpeg` and takes frames.
 //! - [`place_frame`] places a live frame on the video's clock, so render jitter neither skips nor doubles frames.
 //! - [`mux_args`] puts a soundtrack with the video; [`poster`] writes a still.
@@ -29,11 +30,25 @@ pub enum Encode {
     Web { width: u32, crf: u8 },
 }
 
-/// How a frame's pixels are laid out: four bytes each, red first or blue first (the fourth is alpha, or nothing).
+/// How a frame's pixels are laid out: four bytes each, red first or blue first (the fourth is alpha, or nothing); or
+/// already in a video's colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pixels {
     Rgba,
     Bgra,
+    /// NV12: limited-range BT.709 Y′CbCr, a byte of lightness a pixel, then a half-size plane of blue and red
+    /// differences side by side (1.5 bytes a pixel), each side even. Faryn, 2026-12-09: read back as RGB, a frame was
+    /// 4 bytes a pixel to copy, pipe and upload again, which held ffmpeg under 60 frames a second while the game ran,
+    /// and recordings froze; converted on the game's GPU, ffmpeg only encodes them. Not for `Lossless` (RGB).
+    Nv12,
+}
+
+impl Pixels {
+    /// A frame's bytes at `size`.
+    pub fn frame_bytes(self, size: [u32; 2]) -> usize {
+        let pixels = size[0] as usize * size[1] as usize;
+        if self == Pixels::Nv12 { pixels * 3 / 2 } else { pixels * 4 }
+    }
 }
 
 /// What a recording is: its frames' size and layout, its frame rate, and how it's encoded.
@@ -57,6 +72,8 @@ const VAAPI_LABEL: &str = "setparams=color_primaries=bt709:color_trc=bt709";
 /// x264's frames labeled limited-range BT.709 too (the output's flags alone left their primaries and transfer
 /// unknown).
 const X264_LABEL: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+/// Frames already in a video's colours ([`Pixels::Nv12`]) labeled as what they are, so nothing converts them again.
+const NV12_LABEL: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
 /// How a recording's colours are labeled: limited-range BT.709.
 pub const VIDEO_COLOR: [&str; 8] = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"];
 
@@ -68,6 +85,13 @@ pub fn file_arg(path: &str) -> String {
 
 fn strings(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
+}
+
+/// The threads a lossless master's x264 encodes on: half the computer's, at least 3. Faryn, 2026-12-09: on 3, x264's
+/// lossless RGB took about 1.6 cores at 60 frames a second at 2340x1316 and couldn't keep up while the game and
+/// anything else ran, and the recording froze; Erik chose more threads.
+pub fn lossless_threads() -> usize {
+    std::thread::available_parallelism().map_or(3, |n| n.get() / 2).max(3)
 }
 
 /// The ffmpeg arguments for raw frames of `video` piped in, written to `path`: cropped to even sides (H.264 needs
@@ -89,12 +113,17 @@ pub fn ffmpeg_args(path: &str, video: Video, vaapi: bool) -> Vec<String> {
         (Pixels::Rgba, false) => "rgba",
         (Pixels::Bgra, true) => "bgr0",
         (Pixels::Rgba, true) => "rgb0",
+        (Pixels::Nv12, _) => "nv12",
     };
+    // (Frames in a video's colours: labeled so, then scaled for the web or only encoded)
+    let nv12 = video.pixels == Pixels::Nv12;
+    let crop = if nv12 { format!("{crop},{NV12_LABEL}") } else { crop };
     let mut a = strings(&["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", input, "-s", &format!("{w}x{h}"), "-r", &video.fps.to_string(), "-i", "-"]);
     match video.encode {
         Encode::Lossless => {
-            // Labeled as what it is (full range, the RGB matrix); three threads leave a game its cores
-            a.extend(strings(&["-vf", &crop, "-c:v", "libx264rgb", "-preset", "ultrafast", "-qp", "0", "-threads", "3", "-pix_fmt", "bgr0", "-colorspace", "rgb", "-color_range", "pc", "-movflags", "+faststart", path]));
+            // Labeled as what it is (full range, the RGB matrix), on half the computer's threads
+            let threads = lossless_threads().to_string();
+            a.extend(strings(&["-vf", &crop, "-c:v", "libx264rgb", "-preset", "ultrafast", "-qp", "0", "-threads", &threads, "-pix_fmt", "bgr0", "-colorspace", "rgb", "-color_range", "pc", "-movflags", "+faststart", path]));
             return a;
         }
         Encode::Web { width, crf } => {
@@ -107,7 +136,8 @@ pub fn ffmpeg_args(path: &str, video: Video, vaapi: bool) -> Vec<String> {
             let quality = if fine { "16" } else { "20" };
             if vaapi {
                 let convert = "scale_vaapi=format=nv12:out_range=limited:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709";
-                a.extend(strings(&["-vaapi_device", VAAPI_DEVICE, "-vf", &format!("{crop},{VAAPI_LABEL},hwupload,{convert}"), "-c:v", "h264_vaapi"]));
+                let filters = if nv12 { format!("{crop},hwupload") } else { format!("{crop},{VAAPI_LABEL},hwupload,{convert}") };
+                a.extend(strings(&["-vaapi_device", VAAPI_DEVICE, "-vf", &filters, "-c:v", "h264_vaapi"]));
                 // (Live: a bitrate, as a steady quality filled the disk, 180 Mbit/s for voxel grass at 1440p)
                 if fine {
                     a.extend(strings(&["-qp", quality]));
@@ -115,7 +145,8 @@ pub fn ffmpeg_args(path: &str, video: Video, vaapi: bool) -> Vec<String> {
                     a.extend(strings(&["-rc_mode", "VBR", "-b:v", LIVE_BITRATE, "-maxrate", LIVE_MAXRATE]));
                 }
             } else {
-                a.extend(strings(&["-vf", &format!("{crop},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,{X264_LABEL}"), "-c:v", "libx264", "-preset", if fine { "medium" } else { "veryfast" }, "-crf", quality]));
+                let filters = if nv12 { format!("{crop},format=yuv420p") } else { format!("{crop},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,{X264_LABEL}") };
+                a.extend(strings(&["-vf", &filters, "-c:v", "libx264", "-preset", if fine { "medium" } else { "veryfast" }, "-crf", quality]));
             }
         }
     }
@@ -223,10 +254,13 @@ impl Encoder {
         if video.size.iter().any(|side| *side < 2) {
             return Err(format!("A video {}x{} is too small to encode: each side needs 2 pixels or more.", video.size[0], video.size[1]));
         }
+        if video.pixels == Pixels::Nv12 && (video.encode == Encode::Lossless || video.size.iter().any(|side| side % 2 == 1)) {
+            return Err(format!("Frames in a video's colours (NV12) need even sides and a lossy encoding: {}x{}, {:?}.", video.size[0], video.size[1], video.encode));
+        }
         let args = ffmpeg_args(&path.to_string_lossy(), video, vaapi);
         let mut process = programs.start(&args).map_err(|err| format!("ffmpeg couldn't run: {err}"))?;
         let stdin = process.input().ok_or("ffmpeg took no input")?;
-        Ok(Encoder { process, stdin: Some(stdin), frame_bytes: video.size[0] as usize * video.size[1] as usize * 4, ended: false })
+        Ok(Encoder { process, stdin: Some(stdin), frame_bytes: video.pixels.frame_bytes(video.size), ended: false })
     }
 
     /// One frame (four bytes a pixel, rows top first, as `Video::pixels` says), shown for one frame of the video.
@@ -301,6 +335,8 @@ mod tests {
         assert_eq!(value(&ffmpeg_args("out.mp4", video(Encode::Offline), true), "-qp"), Some("16"));
         let master = ffmpeg_args("out.mkv", video(Encode::Lossless), false);
         assert_eq!((value(&master, "-pix_fmt"), value(&master, "-qp"), value(&master, "-c:v")), (Some("bgr0"), Some("0"), Some("libx264rgb")));
+        assert_eq!(value(&master, "-threads"), Some(lossless_threads().to_string().as_str()));
+        assert!(lossless_threads() >= 3);
         let web = ffmpeg_args("loop.mp4", Video { size: [1440, 900], pixels: Pixels::Rgba, fps: 30.0, encode: Encode::Web { width: 1280, crf: 24 } }, true);
         assert_eq!((value(&web, "-pix_fmt"), value(&web, "-r"), value(&web, "-c:v"), value(&web, "-crf"), value(&web, "-preset")), (Some("rgba"), Some("30"), Some("libx264"), Some("24"), Some("slow")));
         assert!(value(&web, "-vf").unwrap().contains("scale=1280:-2"));
@@ -309,6 +345,33 @@ mod tests {
         let mux = mux_args("v.mp4", "a.wav", "out.mp4", false);
         assert_eq!((value(&mux, "-c:v"), value(&mux, "-c:a")), (Some("copy"), Some("aac")));
         assert_eq!(value(&mux_args("v.mp4", "a.wav", "out.mp4", true), "-c:a"), Some("flac"));
+    }
+
+    /// Frames already in a video's colours go in as NV12, labeled limited-range BT.709, and are only uploaded to the
+    /// GPU's encoder (no `scale_vaapi`) or handed to x264 as 4:2:0, or scaled for the web from what they are; the
+    /// encoder, its rate and the file's labels as for RGB frames. Odd sides or a lossless master are refused.
+    #[test]
+    fn frames_in_a_videos_colours_are_only_encoded() {
+        let video = |encode| Video { size: [2340, 1316], pixels: Pixels::Nv12, fps: 60.0, encode };
+        let label = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+        let gpu = ffmpeg_args("out.mp4", video(Encode::Live), true);
+        assert_eq!((value(&gpu, "-pix_fmt"), value(&gpu, "-c:v"), value(&gpu, "-b:v")), (Some("nv12"), Some("h264_vaapi"), Some("40M")));
+        assert_eq!(value(&gpu, "-vf"), Some(format!("crop=2340:1316:0:0,{label},hwupload").as_str()));
+        let cpu = ffmpeg_args("out.mp4", video(Encode::Offline), false);
+        assert_eq!((value(&cpu, "-c:v"), value(&cpu, "-crf"), value(&cpu, "-vf")), (Some("libx264"), Some("16"), Some(format!("crop=2340:1316:0:0,{label},format=yuv420p").as_str())));
+        let web = ffmpeg_args("loop.mp4", video(Encode::Web { width: 1280, crf: 24 }), false);
+        assert!(value(&web, "-vf").unwrap().starts_with(&format!("crop=2340:1316:0:0,{label},scale=1280:-2")), "{web:?}");
+        for args in [&gpu, &cpu, &web] {
+            assert_eq!(value(args, "-color_range"), Some("tv"));
+        }
+        assert_eq!(Pixels::Nv12.frame_bytes([4, 2]), 12);
+        let ffmpeg = Ffmpeg::default();
+        let mut encoder = Encoder::start_with(&ffmpeg, Path::new("a.mp4"), Video { size: [4, 2], ..video(Encode::Live) }, false).unwrap();
+        encoder.write(&[16; 12]).unwrap();
+        assert_eq!(encoder.write(&[16; 32]), Err(String::from("A frame of 32 bytes, where 12 were expected.")));
+        assert!(encoder.finish());
+        assert!(Encoder::start_with(&ffmpeg, Path::new("a.mp4"), Video { size: [5, 2], ..video(Encode::Live) }, false).is_err(), "odd");
+        assert!(Encoder::start_with(&ffmpeg, Path::new("a.mp4"), video(Encode::Lossless), false).is_err(), "lossless");
     }
 
     /// The GPU encoder is tried at a size every encoder takes (at 64x64 AMD's refused it, and every recording fell
