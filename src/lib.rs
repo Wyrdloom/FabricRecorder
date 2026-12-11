@@ -49,10 +49,10 @@ pub enum Pixels {
 }
 
 impl Pixels {
-    /// A frame's bytes at `size`.
+    /// A frame's bytes at `size` (for a size past what memory holds, a count no frame matches).
     pub fn frame_bytes(self, size: [u32; 2]) -> usize {
-        let pixels = size[0] as usize * size[1] as usize;
-        if self == Pixels::Nv12 { pixels * 3 / 2 } else { pixels * 4 }
+        let pixels = (size[0] as usize).saturating_mul(size[1] as usize);
+        if self == Pixels::Nv12 { pixels.saturating_mul(3) / 2 } else { pixels.saturating_mul(4) }
     }
 }
 
@@ -161,11 +161,12 @@ pub fn ffmpeg_args(path: &str, video: Video, vaapi: bool) -> Vec<String> {
 }
 
 /// The ffmpeg arguments that put `video` and `audio` together into `out`: the video copied as it is, the sound
-/// encoded as AAC, or as FLAC when `lossless` (a master's).
+/// encoded as AAC, or as FLAC when `lossless` (a master's). (`-nostdin`: run from a terminal, ffmpeg otherwise reads
+/// its keys as commands, and run in the background, is stopped by the terminal until it's brought forward)
 pub fn mux_args(video: &str, audio: &str, out: &str, lossless: bool) -> Vec<String> {
     let sound: &[&str] = if lossless { &["-c:a", "flac"] } else { &["-c:a", "aac", "-b:a", "160k"] };
     let (video, audio, out) = (&file_arg(video), &file_arg(audio), &file_arg(out));
-    let mut a = strings(&["-hide_banner", "-loglevel", "error", "-y", "-i", video, "-i", audio, "-map", "0:v", "-map", "1:a", "-c:v", "copy"]);
+    let mut a = strings(&["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", video, "-i", audio, "-map", "0:v", "-map", "1:a", "-c:v", "copy"]);
     a.extend(strings(sound));
     a.extend(strings(&["-movflags", "+faststart", out]));
     a
@@ -199,6 +200,24 @@ trait Process: Send + Sync {
     fn input(&mut self) -> Option<Box<dyn Write + Send + Sync>>;
     /// Waits for it to end: whether it ended well.
     fn wait(&mut self) -> bool;
+    /// Stops it, and waits for it to end.
+    fn kill(&mut self);
+    /// Removes a file it was writing, which isn't whole.
+    fn remove(&mut self, path: &Path);
+}
+
+/// The `ffmpeg` on this computer's PATH. (On Windows, with no console window of its own: started by an app with no
+/// console, one would open for each run)
+fn ffmpeg() -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 /// The `ffmpeg` on this computer's PATH.
@@ -206,12 +225,13 @@ struct System;
 
 impl Programs for System {
     fn start(&self, args: &[String]) -> std::io::Result<Box<dyn Process>> {
-        let child = Command::new("ffmpeg").args(args).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+        let child = ffmpeg().args(args).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
         Ok(Box::new(child))
     }
 
     fn succeeds(&self, args: &[String]) -> bool {
-        Command::new("ffmpeg").args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+        // (No input: left the app's own, a terminal's, ffmpeg would read its keys, and be stopped run in the background)
+        ffmpeg().args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
     }
 }
 
@@ -223,11 +243,20 @@ impl Process for Child {
     fn wait(&mut self) -> bool {
         Child::wait(self).is_ok_and(|status| status.success())
     }
+
+    fn kill(&mut self) {
+        let _ = Child::kill(self);
+        let _ = Child::wait(self);
+    }
+
+    fn remove(&mut self, path: &Path) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Whether ffmpeg run by `programs` encodes on the GPU (VAAPI): tried on a frame the size of `VAAPI_PROBE`.
 fn vaapi_probe(programs: &dyn Programs) -> bool {
-    programs.succeeds(&strings(&["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &format!("color=black:s={VAAPI_PROBE}:d=0.1"), "-vaapi_device", VAAPI_DEVICE, "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-f", "null", "-"]))
+    programs.succeeds(&strings(&["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", &format!("color=black:s={VAAPI_PROBE}:d=0.1"), "-vaapi_device", VAAPI_DEVICE, "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-f", "null", "-"]))
 }
 
 /// Whether ffmpeg can encode H.264 on the GPU here (VAAPI): tried once, on a frame the size of `VAAPI_PROBE`
@@ -239,11 +268,14 @@ pub fn vaapi_works() -> bool {
 }
 
 /// `ffmpeg` encoding a recording: started with [`Encoder::start`], given frames with [`Encoder::write`], ended with
-/// [`Encoder::finish`].
+/// [`Encoder::finish`]. A recording that doesn't end whole (ffmpeg failed, or the encoder was dropped unfinished)
+/// leaves no file.
 pub struct Encoder {
     process: Box<dyn Process>,
     stdin: Option<Box<dyn Write + Send + Sync>>,
     frame_bytes: usize,
+    /// The file ffmpeg writes.
+    output: std::path::PathBuf,
     /// Whether ffmpeg has been waited for (by `finish`, or when dropped).
     ended: bool,
 }
@@ -259,13 +291,16 @@ impl Encoder {
         if video.size.iter().any(|side| *side < 2) {
             return Err(format!("A video {}x{} is too small to encode: each side needs 2 pixels or more.", video.size[0], video.size[1]));
         }
+        if !(video.fps.is_finite() && video.fps > 0.0) {
+            return Err(format!("A video can't be {} frames a second.", video.fps));
+        }
         if video.pixels == Pixels::Nv12 && (video.encode == Encode::Lossless || video.size.iter().any(|side| side % 2 == 1)) {
             return Err(format!("Frames in a video's colours (NV12) need even sides and a lossy encoding: {}x{}, {:?}.", video.size[0], video.size[1], video.encode));
         }
         let args = ffmpeg_args(&path.to_string_lossy(), video, vaapi);
         let mut process = programs.start(&args).map_err(|err| format!("ffmpeg couldn't run: {err}"))?;
         let stdin = process.input().ok_or("ffmpeg took no input")?;
-        Ok(Encoder { process, stdin: Some(stdin), frame_bytes: video.pixels.frame_bytes(video.size), ended: false })
+        Ok(Encoder { process, stdin: Some(stdin), frame_bytes: video.pixels.frame_bytes(video.size), output: path.to_path_buf(), ended: false })
     }
 
     /// One frame (four bytes a pixel, rows top first, as `Video::pixels` says), shown for one frame of the video.
@@ -277,24 +312,28 @@ impl Encoder {
         stdin.write_all(frame).map_err(|err| format!("ffmpeg stopped taking frames: {err}"))
     }
 
-    /// Ends the recording: true when ffmpeg wrote the file whole.
+    /// Ends the recording: true when ffmpeg wrote the file whole; else what it wrote is removed.
     pub fn finish(mut self) -> bool {
-        self.end()
-    }
-
-    fn end(&mut self) -> bool {
         drop(self.stdin.take());
         self.ended = true;
-        self.process.wait()
+        let whole = self.process.wait();
+        if !whole {
+            self.process.remove(&self.output);
+        }
+        whole
     }
 }
 
-/// An encoder dropped unfinished (a write failed and its caller gave up) still ends its ffmpeg and waits for it, or
-/// the process stays behind as a zombie until the app ends.
+/// An encoder dropped unfinished (a write failed and its caller gave up, or it panicked) stops its ffmpeg, waits for
+/// it (or it stays behind as a zombie until the app ends) and removes what it wrote: let finish, ffmpeg would write a
+/// file of the frames so far that plays as if it were the whole recording.
 impl Drop for Encoder {
     fn drop(&mut self) {
         if !self.ended {
-            self.end();
+            self.ended = true;
+            self.process.kill();
+            drop(self.stdin.take());
+            self.process.remove(&self.output);
         }
     }
 }
@@ -411,6 +450,8 @@ mod tests {
         missing: bool,
         takes: Option<usize>,
         waited: std::sync::Arc<std::sync::Mutex<usize>>,
+        killed: std::sync::Arc<std::sync::Mutex<usize>>,
+        removed: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
     }
 
     struct Run {
@@ -452,6 +493,14 @@ mod tests {
             *self.ffmpeg.waited.lock().unwrap() += 1;
             !self.ffmpeg.fails
         }
+
+        fn kill(&mut self) {
+            *self.ffmpeg.killed.lock().unwrap() += 1;
+        }
+
+        fn remove(&mut self, path: &Path) {
+            self.ffmpeg.removed.lock().unwrap().push(path.to_path_buf());
+        }
     }
 
     impl Programs for Ffmpeg {
@@ -473,6 +522,10 @@ mod tests {
     impl Ffmpeg {
         fn runs(&self) -> Runs {
             self.runs.lock().unwrap().clone()
+        }
+
+        fn removed(&self) -> Vec<std::path::PathBuf> {
+            self.removed.lock().unwrap().clone()
         }
     }
 
@@ -528,16 +581,56 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("file:loop:1.mp4"));
         assert!(value(&args, "-vf").unwrap().contains("scale=1278:-2"), "{:?}", value(&args, "-vf"));
         let mux = mux_args("-v.mp4", "concat:a|b", "out.mp4", false);
-        assert_eq!((mux[5].as_str(), mux[7].as_str(), mux.last().map(String::as_str)), ("file:-v.mp4", "file:concat:a|b", Some("file:out.mp4")));
+        let inputs: Vec<&str> = mux.windows(2).filter(|w| w[0] == "-i").map(|w| w[1].as_str()).collect();
+        assert_eq!((inputs, mux.last().map(String::as_str)), (vec!["file:-v.mp4", "file:concat:a|b"], Some("file:out.mp4")));
         let ffmpeg = Ffmpeg::default();
         let tiny = Video { size: [1, 48], ..web };
         assert!(Encoder::start_with(&ffmpeg, Path::new("a.mp4"), tiny, false).err().unwrap().contains("too small"));
         assert!(!poster_with(&ffmpeg, &[0; 15], [2, 2], 2, Path::new("a.webp")));
         assert!(ffmpeg.runs().is_empty(), "neither started ffmpeg");
-        drop(Encoder::start_with(&ffmpeg, Path::new("a.mp4"), web, false).unwrap());
-        assert_eq!(*ffmpeg.waited.lock().unwrap(), 1, "dropped: waited for");
         assert!(Encoder::start_with(&ffmpeg, Path::new("a.mp4"), web, false).unwrap().finish());
-        assert_eq!(*ffmpeg.waited.lock().unwrap(), 2, "finished: waited for once, not again when dropped");
+        assert_eq!((*ffmpeg.waited.lock().unwrap(), *ffmpeg.killed.lock().unwrap()), (1, 0), "finished: waited for once, not stopped when dropped");
+        assert!(ffmpeg.removed().is_empty(), "a whole recording is kept");
+    }
+
+    /// An encoder dropped unfinished stops its ffmpeg (which, let finish, would write the frames so far as a file that
+    /// plays as if whole) and removes what it wrote; one whose ffmpeg ends badly removes what it wrote too.
+    #[test]
+    fn a_recording_not_ended_whole_leaves_no_file() {
+        let video = Video { size: [2, 2], pixels: Pixels::Rgba, fps: 30.0, encode: Encode::Live };
+        let ffmpeg = Ffmpeg::default();
+        let mut encoder = Encoder::start_with(&ffmpeg, Path::new("out/dropped.mp4"), video, false).unwrap();
+        encoder.write(&[0; 16]).unwrap();
+        drop(encoder);
+        assert_eq!((*ffmpeg.killed.lock().unwrap(), *ffmpeg.waited.lock().unwrap()), (1, 0), "stopped, not let finish");
+        assert_eq!(ffmpeg.removed(), vec![std::path::PathBuf::from("out/dropped.mp4")]);
+        let fails = Ffmpeg { fails: true, ..Ffmpeg::default() };
+        assert!(!Encoder::start_with(&fails, Path::new("out/failed.mp4"), video, false).unwrap().finish());
+        assert_eq!(fails.removed(), vec![std::path::PathBuf::from("out/failed.mp4")]);
+    }
+
+    /// ffmpeg run with no input piped to it is told not to read the terminal (it read keys as commands, and run in
+    /// the background, was stopped until brought forward).
+    #[test]
+    fn ffmpeg_run_without_frames_never_reads_the_terminal() {
+        let ffmpeg = Ffmpeg::default();
+        vaapi_probe(&ffmpeg);
+        assert!(ffmpeg.runs()[0].0.contains(&String::from("-nostdin")), "the GPU probe");
+        assert!(mux_args("v.mp4", "a.wav", "out.mp4", false).contains(&String::from("-nostdin")), "a soundtrack added");
+    }
+
+    /// A frame rate that isn't a number of frames a second is refused before ffmpeg starts; a frame size past what
+    /// memory holds gives a count no frame matches, not an overflow.
+    #[test]
+    fn a_video_that_cant_be_is_refused() {
+        let ffmpeg = Ffmpeg::default();
+        for fps in [0.0, -30.0, f64::NAN, f64::INFINITY] {
+            let video = Video { size: [2, 2], pixels: Pixels::Rgba, fps, encode: Encode::Live };
+            assert!(Encoder::start_with(&ffmpeg, Path::new("a.mp4"), video, false).err().unwrap().contains("frames a second"), "{fps}");
+        }
+        assert!(ffmpeg.runs().is_empty());
+        assert_eq!(Pixels::Rgba.frame_bytes([u32::MAX, u32::MAX]), usize::MAX);
+        assert_eq!(Pixels::Nv12.frame_bytes([u32::MAX, u32::MAX]), usize::MAX / 2);
     }
 
     /// The GPU encoder is tried with ffmpeg on a frame of `VAAPI_PROBE` on the VAAPI device; it works when that run

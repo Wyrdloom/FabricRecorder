@@ -77,7 +77,10 @@ $root = Split-Path $PSScriptRoot -Parent
 function Invoke-Check([string]$Name, [scriptblock]$Command) {
     Write-Host "== $Name" -ForegroundColor Cyan
     if ($DryRun) { return }
-    Push-Location $root
+    # (As it is: a folder named with [ ] is never read as a wildcard)
+    # (Back with Set-Location -LiteralPath: Pop-Location reads [ ] in a folder's name as a wildcard, 2026-12-10)
+    $startedIn = (Get-Location).ProviderPath
+    Set-Location -LiteralPath $root
     try {
         $global:LASTEXITCODE = 0
         # (Its errors are read with its output, as text: a program's stderr run in a script block was written to the
@@ -86,7 +89,7 @@ function Invoke-Check([string]$Name, [scriptblock]$Command) {
         if ($LASTEXITCODE) { throw "$Name failed with exit code $LASTEXITCODE." }
     }
     finally {
-        Pop-Location
+        Set-Location -LiteralPath $startedIn
     }
 }
 
@@ -170,7 +173,7 @@ function Get-CodeChanges {
             if ($status -match 'R') { $files += $fields[$i] }
         }
     }
-    $files = @($files | Where-Object { $_ -notmatch '^(\.taskproxy|PowerShell|e2e)/' -and $_ -notmatch '\.md$' -and $_ -ne 'Cargo.lock' })
+    $files = @($files | Where-Object { $_ -notmatch '^(\.taskproxy|PowerShell|tests/powershell|e2e)/' -and $_ -notmatch '\.md$' -and $_ -ne 'Cargo.lock' })
     if (-not $files.Count) { return @() }
     # Files a crate leaves out of itself, and manifests changed only in their versions
     $crates = @(Get-WorkspaceCrates | Sort-Object { $_.Folder.Length } -Descending)
@@ -246,6 +249,10 @@ Invoke-Check "Check Fabric Recorder's details for crates.io" { Assert-PublishDet
 if (-not $SkipTests) {
     # The unit tests need nothing outside the repository (ffmpeg is a stand-in in them); then the same checks against
     # this computer's ffmpeg, on this computer only (never in CI), which fail when it's missing.
+    # The scripts' own tests (tests/powershell, with Pester), on this computer only
+    if (Test-Path -LiteralPath (Join-Path $root 'tests/powershell')) {
+        Invoke-Check "Run the scripts' tests" { & (Join-Path $root 'PowerShell/TestScripts.ps1') }
+    }
     Invoke-Check "Run Fabric Recorder's unit tests" { cargo test -p fabric_recorder }
     Invoke-Check "Run Fabric Recorder's end-to-end tests" { cargo test -p fabric_recorder_e2e }
 }

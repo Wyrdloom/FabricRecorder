@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "fabric_mp4"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "fabric_recorder"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fabric_mp4",
  "fabric_system_codecs",
@@ -23,4 +23,4 @@ dependencies = [
 
 [[package]]
 name = "fabric_system_codecs"
-version = "0.1.4"
+version = "0.1.6"

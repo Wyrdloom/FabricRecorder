@@ -1,5 +1,5 @@
 //! A recording written by this computer's own encoder (`SystemEncoder`), no ffmpeg program used to write it: every
-//! frame and its soundtrack, which ffmpeg then reads without a word. It needs an encoder (on Linux, FFmpeg 9's
+//! frame and its soundtrack, which ffmpeg then reads without a word. It needs an encoder (on Linux, FFmpeg's
 //! libavcodec) and ffmpeg to check it, and fails without them: an end-to-end test, run only on a developer's computer.
 
 use fabric_recorder::{Soundtrack, SystemEncoder, system_encoder_works};
